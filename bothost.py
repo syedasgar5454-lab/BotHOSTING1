@@ -52,8 +52,8 @@ def alive(pid):
         return False
 
 
-def menu():
-    return InlineKeyboardMarkup([
+def menu(uid=None):
+    rows = [
         [InlineKeyboardButton("🤖 My Bots", callback_data="mybots"),
          InlineKeyboardButton("➕ Deploy Bot", callback_data="deploy")],
         [InlineKeyboardButton("🎁 Refer & Earn", callback_data="refer"),
@@ -61,7 +61,28 @@ def menu():
         [InlineKeyboardButton("➕ Add Channel", callback_data="channel")],
         [InlineKeyboardButton("🤖 Ask AI", callback_data="ai")],
         [InlineKeyboardButton("💎 Subscription", callback_data="sub")],
+    ]
+    if uid == ADMIN_ID:
+        rows.append([InlineKeyboardButton("👑 Admin Panel", callback_data="admin")])
+    return InlineKeyboardMarkup(rows)
+
+
+def admin_menu():
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("📊 Stats", callback_data="a_stats"),
+         InlineKeyboardButton("👥 Users", callback_data="a_users")],
+        [InlineKeyboardButton("💎 Plan do", callback_data="a_grant"),
+         InlineKeyboardButton("📢 Broadcast", callback_data="a_bcast")],
+        [InlineKeyboardButton("🤖 Running Bots", callback_data="a_bots")],
     ])
+
+
+def apply_grant(uid, days):
+    u = get_user(uid)
+    base = max(u[0], time.time()) if u else time.time()
+    db.execute("INSERT OR IGNORE INTO users(id, expiry) VALUES(?,?)", (uid, base))
+    db.execute("UPDATE users SET expiry=? WHERE id=?", (base + days * 86400, uid))
+    db.commit()
 
 
 async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -84,7 +105,7 @@ async def start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         f"Welcome to BotHost!\nHost your Telegram bots 24x7.\n\n"
         f"Plan: {'Free trial' if expiry > time.time() else 'Expired'}, {left_text(expiry)}\n"
-        f"Your ID: {uid}", reply_markup=menu())
+        f"Your ID: {uid}", reply_markup=menu(uid))
 
 
 def scan(path):
@@ -104,6 +125,36 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     user = get_user(uid)
     if not user:
         await q.message.reply_text("Pehle /start dabao.")
+        return
+
+    if d.startswith("a") and d in ("admin", "a_stats", "a_users", "a_grant", "a_bcast", "a_bots"):
+        if uid != ADMIN_ID:
+            return
+        if d == "admin":
+            await q.message.reply_text("👑 Admin Panel", reply_markup=admin_menu())
+        elif d == "a_stats":
+            total = db.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            active = db.execute("SELECT COUNT(*) FROM users WHERE expiry>?", (time.time(),)).fetchone()[0]
+            nbots = db.execute("SELECT COUNT(*) FROM bots").fetchone()[0]
+            running = sum(1 for (p,) in db.execute("SELECT pid FROM bots WHERE pid IS NOT NULL").fetchall() if alive(p))
+            await q.message.reply_text(
+                f"📊 Stats\n\nTotal users: {total}\nActive plan: {active}\n"
+                f"Total bots: {nbots}\nRunning bots: {running}")
+        elif d == "a_users":
+            rows = db.execute("SELECT id, expiry, refs FROM users ORDER BY expiry DESC LIMIT 30").fetchall()
+            txt = "👥 Users (top 30)\n\n" + "\n".join(
+                f"{i} | {left_text(e)} | refs {r}" for i, e, r in rows)
+            await q.message.reply_text(txt or "Koi user nahi.")
+        elif d == "a_grant":
+            ctx.user_data["await"] = "a_grant"
+            await q.message.reply_text("Aise bhejo: user_id din\nJaise: 7097654045 30")
+        elif d == "a_bcast":
+            ctx.user_data["await"] = "a_bcast"
+            await q.message.reply_text("Sabko bhejne wala message likho:")
+        elif d == "a_bots":
+            rows = db.execute("SELECT id, user_id, file, pid FROM bots WHERE pid IS NOT NULL").fetchall()
+            lines = [f"#{b} user {u} {os.path.basename(f)}" for b, u, f, p in rows if alive(p)]
+            await q.message.reply_text("🤖 Running bots\n\n" + ("\n".join(lines) or "Koi nahi."))
         return
 
     if d == "mybots":
@@ -206,6 +257,29 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    mode = ctx.user_data.get("await")
+    if uid == ADMIN_ID and mode == "a_grant":
+        try:
+            t_uid, days = update.message.text.split()
+            apply_grant(int(t_uid), float(days))
+            ctx.user_data["await"] = None
+            await update.message.reply_text("✅ Plan de diya.")
+            await ctx.bot.send_message(int(t_uid), f"💎 Aapko {float(days):g} din ka plan mila!")
+        except Exception:
+            await update.message.reply_text("Galat format. Aise bhejo: 7097654045 30")
+        return
+    if uid == ADMIN_ID and mode == "a_bcast":
+        ctx.user_data["await"] = None
+        n = 0
+        for (u,) in db.execute("SELECT id FROM users").fetchall():
+            try:
+                await ctx.bot.send_message(u, update.message.text)
+                n += 1
+            except Exception:
+                pass
+        await update.message.reply_text(f"📢 Sent: {n}")
+        return
     if ctx.user_data.get("await") == "channel":
         ch = update.message.text.strip()
         db.execute("UPDATE users SET channel=? WHERE id=?", (ch, update.effective_user.id))
@@ -227,6 +301,11 @@ async def grant(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
     db.commit()
     await update.message.reply_text("✅ Plan de diya.")
     await ctx.bot.send_message(uid, f"💎 Aapko {days:g} din ka plan mila!")
+
+
+async def admin_cmd(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if update.effective_user.id == ADMIN_ID:
+        await update.message.reply_text("👑 Admin Panel", reply_markup=admin_menu())
 
 
 async def broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -278,6 +357,7 @@ def main():
     app = Application.builder().token(TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("grant", grant))
+    app.add_handler(CommandHandler("admin", admin_cmd))
     app.add_handler(CommandHandler("broadcast", broadcast))
     app.add_handler(CallbackQueryHandler(buttons))
     app.add_handler(MessageHandler(filters.Document.ALL, on_file))
