@@ -29,7 +29,7 @@ db = sqlite3.connect("bothost.db", check_same_thread=False)
 db.execute("""CREATE TABLE IF NOT EXISTS users(
     id INTEGER PRIMARY KEY, expiry REAL, ref_by INTEGER, refs INTEGER DEFAULT 0, channel TEXT)""")
 db.execute("""CREATE TABLE IF NOT EXISTS bots(
-    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, file TEXT, pid INTEGER)""")
+    id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, file TEXT, pid INTEGER, blocked INTEGER DEFAULT 0)""")
 db.commit()
 
 
@@ -219,7 +219,9 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
             p = subprocess.Popen([sys.executable, f], cwd=os.path.dirname(f),
                                  stdout=open(f + ".log", "a"), stderr=subprocess.STDOUT)
             db.execute("UPDATE bots SET pid=? WHERE id=?", (p.pid, bid))
+            db.commit()
             await q.message.reply_text("▶️ Bot start ho gaya.")
+            ctx.application.create_task(watch_bot(ctx, int(bid)))
         elif act == "stop":
             db.execute("UPDATE bots SET pid=NULL WHERE id=?", (bid,))
             await q.message.reply_text("⏹ Bot band kar diya.")
@@ -229,6 +231,45 @@ async def buttons(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
                 os.remove(f)
             await q.message.reply_text("🗑 Delete ho gaya.")
         db.commit()
+
+
+def run_bot(uid, path):
+    p = subprocess.Popen([sys.executable, path], cwd=os.path.dirname(path),
+                         stdout=open(path + ".log", "a"), stderr=subprocess.STDOUT)
+    cur = db.execute("INSERT INTO bots(user_id, file, pid) VALUES(?,?,?)", (uid, path, p.pid))
+    db.commit()
+    return cur.lastrowid
+
+
+async def watch_bot(ctx: ContextTypes.DEFAULT_TYPE, bid):
+    # Crash hone par error dikhao aur (agar file rules nahi todti) restart button do.
+    row = db.execute("SELECT user_id, file, pid FROM bots WHERE id=?", (bid,)).fetchone()
+    if not row:
+        return
+    uid, path, pid = row
+    while alive(pid):
+        await __import__("asyncio").sleep(5)
+        row = db.execute("SELECT pid FROM bots WHERE id=?", (bid,)).fetchone()
+        if not row or row[0] != pid:
+            return  # user ne khud stop/delete/restart kiya
+    if not scan(path):
+        return  # blocked file: koi auto-restart nahi
+    db.execute("UPDATE bots SET pid=NULL WHERE id=?", (bid,))
+    db.commit()
+    log_path = path + ".log"
+    tail = ""
+    if os.path.exists(log_path):
+        with open(log_path, "r", errors="ignore") as f:
+            tail = f.read()[-500:]
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Auto-restart", callback_data=f"run_{bid}")]])
+    try:
+        await ctx.bot.send_message(
+            uid,
+            f"⚠️ Aapka bot \"{os.path.basename(path)}\" error ki wajah se band ho gaya.\n\n"
+            f"Error:\n{tail}\n\n👇 Neeche button se restart kar sakte ho.",
+            reply_markup=kb)
+    except Exception:
+        pass
 
 
 async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
@@ -248,12 +289,10 @@ async def on_file(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
         os.remove(path)
         await msg.edit_text("⛔ Ye file hamare rules todti hai (abusive/spam/malicious). Block ho gayi.")
         return
-    p = subprocess.Popen([sys.executable, path], cwd=udir,
-                         stdout=open(path + ".log", "a"), stderr=subprocess.STDOUT)
-    db.execute("INSERT INTO bots(user_id, file, pid) VALUES(?,?,?)", (uid, path, p.pid))
-    db.commit()
+    bid = run_bot(uid, path)
     ctx.user_data["await"] = None
     await msg.edit_text("✅ Bot deploy ho gaya! 🤖 My Bots mein dekho.")
+    ctx.application.create_task(watch_bot(ctx, bid))
 
 
 async def on_text(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
